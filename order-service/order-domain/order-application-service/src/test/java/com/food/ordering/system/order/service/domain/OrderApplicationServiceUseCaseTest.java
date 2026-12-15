@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.time.ZoneId;
@@ -206,6 +207,50 @@ class OrderApplicationServiceUseCaseTest {
                 () -> assertEquals(OutboxStatus.STARTED, savedOutbox.getOutboxStatus()),
                 () -> assertEquals(PaymentOrderStatus.PENDING, savedOutbox.getPayload().paymentOrderStatus())
         );
+    }
+
+    @Test
+    @DisplayName("createOrder: calls the AI interpreter outside any transaction, then persists order and outbox inside one")
+    void shouldInterpretOrderNotesOutsideTransactionAndPersistInsideTransaction() {
+        List<Boolean> transactionActiveDuringInterpretation = new java.util.ArrayList<>();
+        List<Boolean> transactionActiveDuringOrderSave = new java.util.ArrayList<>();
+        List<Boolean> transactionActiveDuringOutboxSave = new java.util.ArrayList<>();
+        Order savedOrder = orderDataMapper.createOrderCommandToOrder(createOrderCommand);
+        savedOrder.setId(new OrderId(ORDER_ID));
+
+        when(orderNoteInterpreter.interpret(ORDER_NOTES)).thenAnswer(invocation -> {
+            transactionActiveDuringInterpretation.add(TransactionSynchronizationManager.isActualTransactionActive());
+            return interpretedPreferences;
+        });
+        when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> {
+            transactionActiveDuringOrderSave.add(TransactionSynchronizationManager.isActualTransactionActive());
+            return savedOrder;
+        });
+        when(paymentOutboxRepository.save(any(OrderPaymentOutboxMessage.class))).thenAnswer(invocation -> {
+            transactionActiveDuringOutboxSave.add(TransactionSynchronizationManager.isActualTransactionActive());
+            return buildOrderPaymentOutboxMessage();
+        });
+
+        orderApplicationService.createOrder(createOrderCommand);
+
+        assertAll("AI call must not hold a DB transaction; order and outbox must share one",
+                () -> assertEquals(List.of(false), transactionActiveDuringInterpretation),
+                () -> assertEquals(List.of(true), transactionActiveDuringOrderSave),
+                () -> assertEquals(List.of(true), transactionActiveDuringOutboxSave));
+    }
+
+    @Test
+    @DisplayName("createOrder: still creates the order with empty preferences when the AI interpreter fails")
+    void shouldCreateOrderWithEmptyPreferencesWhenInterpreterFails() {
+        when(orderNoteInterpreter.interpret(ORDER_NOTES)).thenThrow(new IllegalStateException("model unavailable"));
+
+        CreateOrderResponse response = orderApplicationService.createOrder(createOrderCommand);
+
+        ArgumentCaptor<Order> orderCaptor = ArgumentCaptor.forClass(Order.class);
+        verify(orderRepository).save(orderCaptor.capture());
+        assertAll(
+                () -> assertEquals(OrderStatus.PENDING, response.getOrderStatus()),
+                () -> assertEquals(OrderPreferences.builder().build(), orderCaptor.getValue().getOrderPreferences()));
     }
 
     @Test

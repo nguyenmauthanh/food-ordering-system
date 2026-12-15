@@ -12,6 +12,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.util.Map;
 
 @Slf4j
@@ -84,25 +85,40 @@ public class AIOrderNoteInterpreter implements OrderNoteInterpreter {
     private final ChatClient chatClient;
     private final Resource orderNoteInterpreterPrompt;
     private final int maxAttempts;
+    private final Duration timeBudget;
 
     public AIOrderNoteInterpreter(@Qualifier("orderNoteInterpreterChatClient") ChatClient chatClient,
                                   @Value("classpath:/templates/order-interpreter-prompt.st") Resource orderNoteInterpreterPrompt,
-                                  @Value("${order.ai.interpreter.max-attempts:3}") int maxAttempts) {
+                                  @Value("${order.ai.interpreter.max-attempts:3}") int maxAttempts,
+                                  @Value("${order.ai.interpreter.time-budget:8s}") Duration timeBudget) {
         this.chatClient = chatClient;
         this.orderNoteInterpreterPrompt = orderNoteInterpreterPrompt;
         this.maxAttempts = maxAttempts;
+        this.timeBudget = timeBudget;
     }
 
 
+    /**
+     * Interprets the notes, retrying unparsable answers up to {@code maxAttempts} times. No new attempt is
+     * started once {@code timeBudget} has elapsed, so the total latency stays bounded by roughly
+     * {@code timeBudget} plus one in-flight model call (itself bounded by {@code spring.ai.retry.*} and
+     * {@code spring.http.client.read-timeout}).
+     */
     @Override
     public OrderPreferences interpret(String orderNotes) {
         AIOrderNoteInterpreterException lastException = null;
         PromptTemplate promptTemplate = new PromptTemplate(orderNoteInterpreterPrompt);
+        long deadline = System.nanoTime() + timeBudget.toNanos();
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (attempt > 1 && System.nanoTime() >= deadline) {
+                log.warn("Order Interpreter AI time budget of {} exhausted after {} attempt(s)", timeBudget, attempt - 1);
+                break;
+            }
             try {
                 String retryWarning = getRetryWarning(attempt);
                 OrderPreferences orderPreferences = doInterpret(orderNotes, promptTemplate, retryWarning);
-                log.info("Returning order preferences for order notes: {}", orderNotes);
+                // Order notes may contain personal data (addresses, phone hints): do not log their content.
+                log.info("Returning order preferences interpreted on attempt {}", attempt);
                 return orderPreferences;
             } catch (Exception e) {
                 log.warn("Error in Order Interpreter AI response: {}", e.getMessage());

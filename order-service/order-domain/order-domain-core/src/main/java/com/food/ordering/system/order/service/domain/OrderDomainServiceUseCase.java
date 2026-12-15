@@ -59,6 +59,13 @@ public class OrderDomainServiceUseCase implements OrderDomainService {
 
     }
 
+    @Override
+    public void failOrderCancellation(Order order, List<String> failureMessages) {
+        order.failCancellation(failureMessages);
+        log.error("Refund failed while cancelling order with id: {}. Order is CANCELLATION_FAILED and requires "
+                + "manual intervention. Reasons: {}", order.getId().getValue(), failureMessages);
+    }
+
     private void validateRestaurant(Restaurant restaurant) {
         if (!restaurant.isActive())
             throw new OrderDomainException(String.format("Restaurant with id: %s is currently not active",

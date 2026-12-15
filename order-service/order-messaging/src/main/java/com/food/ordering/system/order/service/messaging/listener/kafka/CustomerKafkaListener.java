@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.postgresql.util.PSQLState;
 import org.springframework.dao.DataAccessException;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.handler.annotation.Payload;
@@ -45,14 +46,24 @@ public class CustomerKafkaListener implements KafkaConsumer<CustomerAvroModel> {
                 partitions,
                 offsets);
 
-        safeMessages.forEach(customerAvroModel -> {
+        for (int index = 0; index < safeMessages.size(); index++) {
             try {
-                customerMessageListener.customerCreated(
-                        orderMessagingDataMapper.customerAvroModelToCustomerModel(customerAvroModel));
-            } catch (DataAccessException dataAccessException) {
-                handleDataAccessException(dataAccessException, customerAvroModel.getId());
+                projectCustomer(safeMessages.get(index));
+            } catch (RuntimeException exception) {
+                // Lets the container error handler retry / dead-letter only this record, not the whole batch.
+                throw new BatchListenerFailedException(
+                        "Failed to project customer at batch index " + index, exception, index);
             }
-        });
+        }
+    }
+
+    private void projectCustomer(CustomerAvroModel customerAvroModel) {
+        try {
+            customerMessageListener.customerCreated(
+                    orderMessagingDataMapper.customerAvroModelToCustomerModel(customerAvroModel));
+        } catch (DataAccessException dataAccessException) {
+            handleDataAccessException(dataAccessException, customerAvroModel.getId());
+        }
     }
 
     private void handleDataAccessException(DataAccessException dataAccessException, UUID customerId) {

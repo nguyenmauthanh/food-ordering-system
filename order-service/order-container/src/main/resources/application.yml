@@ -44,6 +44,19 @@ spring:
           model: llama3.2:1b
           max-num-tokens: 512
           temperature: 0.7
+    # Spring AI retries transient HTTP errors itself (default: 10 attempts, backoff up to 3 minutes).
+    # Keep it short: order creation waits for the interpreter, and it is best effort anyway.
+    retry:
+      max-attempts: 2
+      backoff:
+        initial-interval: 500ms
+        multiplier: 2
+        max-interval: 1s
+  # Applied to the RestClient used by the OpenAI/Ollama clients, so a hung model call cannot block forever.
+  http:
+    client:
+      connect-timeout: 2s
+      read-timeout: 5s
   kafka:
     template:
       observation-enabled: true
@@ -70,6 +83,9 @@ order:
     provider: openai
     interpreter:
       max-attempts: 3
+      # No new attempt starts after this. Worst case ~ time-budget + one in-flight call
+      # (spring.ai.retry.max-attempts x spring.http.client.read-timeout + backoff).
+      time-budget: 8s
 
 kafka-config:
   bootstrap-servers: localhost:19092, localhost:29092, localhost:39092

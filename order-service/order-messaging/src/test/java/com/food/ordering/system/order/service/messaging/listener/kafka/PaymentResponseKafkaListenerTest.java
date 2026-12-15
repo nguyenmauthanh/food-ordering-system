@@ -20,6 +20,7 @@ import org.postgresql.util.PSQLState;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.dao.QueryTimeoutException;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 
 import java.math.BigDecimal;
 import java.sql.SQLException;
@@ -30,6 +31,8 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
@@ -127,35 +130,66 @@ class PaymentResponseKafkaListenerTest {
     }
 
     @Test
-    @DisplayName("Swallows OptimisticLockingFailureException as idempotent NO-OP without triggering Kafka retry")
-    void shouldSwallowOptimisticLockingFailureException() {
+    @DisplayName("Reports OptimisticLockingFailureException to the container for retry instead of dropping the message")
+    void shouldReportOptimisticLockingFailureForRetry() {
         Value after = buildValue(PaymentStatus.COMPLETED.name());
         Envelope envelope = buildCreateEnvelope(after);
         PaymentOrderEventPayload payload = buildPayload(PaymentStatus.COMPLETED.name(), List.of());
         PaymentResponse mappedResponse = PaymentResponse.builder().orderId(ORDER_ID).sagaId(SAGA_ID).build();
+        OptimisticLockingFailureException conflict = new OptimisticLockingFailureException("Concurrent update");
 
         when(kafkaMessageHelper.getOrderEventPayload(RAW_PAYLOAD, PaymentOrderEventPayload.class)).thenReturn(payload);
         when(orderMessagingDataMapper.paymentResponseAvroModelToPaymentResponse(payload, after)).thenReturn(mappedResponse);
-        doThrow(new OptimisticLockingFailureException("Concurrent update"))
-                .when(paymentResponseMessageListener).paymentCompleted(mappedResponse);
+        doThrow(conflict).when(paymentResponseMessageListener).paymentCompleted(mappedResponse);
 
-        assertDoesNotThrow(() -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(13L)));
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
+                () -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(13L)));
+        assertEquals(0, failure.getIndex());
+        assertSame(conflict, failure.getCause());
     }
 
     @Test
-    @DisplayName("Swallows OrderNotFoundException without triggering Kafka retry")
-    void shouldSwallowOrderNotFoundException() {
+    @DisplayName("Reports OrderNotFoundException to the container (retry, then dead-letter topic) instead of dropping it")
+    void shouldReportOrderNotFoundForRetryAndDeadLetter() {
         Value after = buildValue(PaymentStatus.COMPLETED.name());
         Envelope envelope = buildCreateEnvelope(after);
         PaymentOrderEventPayload payload = buildPayload(PaymentStatus.COMPLETED.name(), List.of());
         PaymentResponse mappedResponse = PaymentResponse.builder().orderId(ORDER_ID).sagaId(SAGA_ID).build();
+        OrderNotFoundException notFound = new OrderNotFoundException("Order not found");
 
         when(kafkaMessageHelper.getOrderEventPayload(RAW_PAYLOAD, PaymentOrderEventPayload.class)).thenReturn(payload);
         when(orderMessagingDataMapper.paymentResponseAvroModelToPaymentResponse(payload, after)).thenReturn(mappedResponse);
-        doThrow(new OrderNotFoundException("Order not found"))
-                .when(paymentResponseMessageListener).paymentCompleted(mappedResponse);
+        doThrow(notFound).when(paymentResponseMessageListener).paymentCompleted(mappedResponse);
 
-        assertDoesNotThrow(() -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(14L)));
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
+                () -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(14L)));
+        assertSame(notFound, failure.getCause());
+    }
+
+    @Test
+    @DisplayName("Reports the index of the failing record so earlier records in the batch are committed, not reprocessed")
+    void shouldReportIndexOfFailingRecordInBatch() {
+        Value okAfter = buildValue(PaymentStatus.COMPLETED.name());
+        Value failingAfter = buildValue(PaymentStatus.COMPLETED.name());
+        PaymentOrderEventPayload payload = buildPayload(PaymentStatus.COMPLETED.name(), List.of());
+        PaymentResponse okResponse = PaymentResponse.builder().orderId(ORDER_ID).sagaId(SAGA_ID).build();
+        PaymentResponse failingResponse = PaymentResponse.builder().orderId(ORDER_ID).sagaId("other-saga").build();
+
+        when(kafkaMessageHelper.getOrderEventPayload(RAW_PAYLOAD, PaymentOrderEventPayload.class)).thenReturn(payload);
+        // Records are mapped in batch order: first the OK one, then the failing one.
+        when(orderMessagingDataMapper.paymentResponseAvroModelToPaymentResponse(eq(payload), any(Value.class)))
+                .thenReturn(okResponse, failingResponse);
+        OrderNotFoundException notFound = new OrderNotFoundException("Order not found");
+        // lenient: paymentCompleted is also (legitimately) called with okResponse
+        lenient().doThrow(notFound).when(paymentResponseMessageListener).paymentCompleted(failingResponse);
+
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
+                () -> listener.receive(List.of(buildCreateEnvelope(okAfter), buildCreateEnvelope(failingAfter)),
+                        List.of(SAGA_ID, SAGA_ID), List.of(0, 0), List.of(20L, 21L)));
+
+        assertSame(notFound, failure.getCause());
+        assertEquals(1, failure.getIndex());
+        verify(paymentResponseMessageListener).paymentCompleted(okResponse);
     }
 
     @Test
@@ -190,8 +224,9 @@ class PaymentResponseKafkaListenerTest {
         when(orderMessagingDataMapper.paymentResponseAvroModelToPaymentResponse(payload, after)).thenReturn(mappedResponse);
         doThrow(transientDbError).when(paymentResponseMessageListener).paymentCompleted(mappedResponse);
 
-        assertThrows(QueryTimeoutException.class,
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
                 () -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(16L)));
+        assertSame(transientDbError, failure.getCause());
     }
 
     private static Envelope buildCreateEnvelope(Value after) {

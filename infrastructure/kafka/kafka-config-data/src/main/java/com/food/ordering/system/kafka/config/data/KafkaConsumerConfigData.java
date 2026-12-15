@@ -24,4 +24,11 @@ public class KafkaConsumerConfigData {
     private Integer maxPollRecords;
     private Integer maxPartitionFetchBytesDefault;
     private Integer maxPartitionFetchBytesBoostFactor;
+    /** Retries of a failing record before it is sent to the dead-letter topic. */
+    private Integer retryMaxAttempts = 3;
+    private Long retryInitialIntervalMs = 1000L;
+    private Double retryMultiplier = 2.0;
+    private Long retryMaxIntervalMs = 10000L;
+    /** Dead-letter topic name = source topic + this suffix. */
+    private String deadLetterTopicSuffix = ".DLT";
 }

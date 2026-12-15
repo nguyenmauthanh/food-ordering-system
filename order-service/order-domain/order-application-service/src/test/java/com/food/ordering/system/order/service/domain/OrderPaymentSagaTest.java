@@ -231,6 +231,55 @@ class OrderPaymentSagaTest {
     }
 
     @Test
+    @DisplayName("rollback (FAILED while CANCELLING): refund failed -> order CANCELLATION_FAILED, both outboxes FAILED, never CANCELLED")
+    void shouldMarkCancellationFailedWhenRefundFails() {
+        Order cancellingOrder = buildOrder(OrderStatus.CANCELLING);
+        paymentOutboxMessage.setSagaStatus(SagaStatus.PROCESSING);
+        paymentOutboxMessage.setOrderStatus(OrderStatus.CANCELLING);
+        OrderApprovalOutboxMessage approvalOutboxMessage = OrderApprovalOutboxMessage.builder()
+                .id(UUID.randomUUID())
+                .sagaId(SAGA_ID)
+                .createdAt(ZonedDateTime.now(ZoneId.of(UTC)))
+                .type(SagaConstants.ORDER_SAGA_NAME)
+                .payload(mock(OrderApprovalOutboxPayload.class))
+                .orderStatus(OrderStatus.CANCELLING)
+                .sagaStatus(SagaStatus.COMPENSATING)
+                .outboxStatus(OutboxStatus.COMPLETED)
+                .version(0)
+                .build();
+        List<String> failureMessages = List.of("Refund rejected by payment provider");
+        PaymentResponse refundFailedResponse = buildPaymentResponse(PaymentStatus.FAILED, failureMessages);
+
+        when(paymentOutboxHelper.getPaymentOutboxMessageBySagaIdAndSagaStatus(
+                SAGA_ID, SagaStatus.STARTED, SagaStatus.PROCESSING))
+                .thenReturn(Optional.of(paymentOutboxMessage));
+        when(orderSagaHelper.findOrder(ORDER_ID.toString())).thenReturn(cancellingOrder);
+        doAnswer(invocation -> {
+            cancellingOrder.failCancellation(failureMessages);
+            return null;
+        }).when(orderDomainService).failOrderCancellation(cancellingOrder, failureMessages);
+        when(orderSagaHelper.orderStatusToSagaStatus(OrderStatus.CANCELLATION_FAILED)).thenReturn(SagaStatus.FAILED);
+        when(approvalOutboxHelper.getApprovalOutboxMessageBySagaIdAndSagaStatus(SAGA_ID, SagaStatus.COMPENSATING))
+                .thenReturn(Optional.of(approvalOutboxMessage));
+
+        orderPaymentSaga.rollback(refundFailedResponse);
+
+        verify(orderDomainService, never()).cancelOrder(any(), any());
+        verify(orderSagaHelper).saveOrder(cancellingOrder);
+        verify(paymentOutboxHelper).save(paymentOutboxCaptor.capture());
+        verify(approvalOutboxHelper).save(approvalOutboxCaptor.capture());
+
+        assertAll("Refund failure must be visible, not reported as a successful cancellation",
+                () -> assertEquals(OrderStatus.CANCELLATION_FAILED, cancellingOrder.getOrderStatus()),
+                () -> assertEquals(failureMessages, cancellingOrder.getFailureMessages()),
+                () -> assertEquals(OrderStatus.CANCELLATION_FAILED, paymentOutboxCaptor.getValue().getOrderStatus()),
+                () -> assertEquals(SagaStatus.FAILED, paymentOutboxCaptor.getValue().getSagaStatus()),
+                () -> assertEquals(OrderStatus.CANCELLATION_FAILED, approvalOutboxCaptor.getValue().getOrderStatus()),
+                () -> assertEquals(SagaStatus.FAILED, approvalOutboxCaptor.getValue().getSagaStatus())
+        );
+    }
+
+    @Test
     @DisplayName("rollback (CANCELLED): throws OrderDomainException when approval outbox message in COMPENSATING is missing")
     void shouldThrowExceptionWhenApprovalOutboxMessageIsMissingDuringCancellationRollback() {
         Order cancellingOrder = buildOrder(OrderStatus.CANCELLING);

@@ -4,7 +4,6 @@ import com.food.ordering.system.kafka.consumer.KafkaConsumer;
 import com.food.ordering.system.kafka.order.avro.model.PaymentStatus;
 import com.food.ordering.system.kafka.producer.KafkaMessageHelper;
 import com.food.ordering.system.messaging.DebeziumOp;
-import com.food.ordering.system.order.service.domain.exception.OrderNotFoundException;
 import com.food.ordering.system.order.service.domain.ports.input.message.listener.payment.PaymentResponseMessageListener;
 import com.food.ordering.system.order.service.messaging.mapper.OrderMessagingDataMapper;
 import com.food.ordering.system.order.service.messaging.payload.PaymentOrderEventPayload;
@@ -13,8 +12,8 @@ import debezium.payment.order_outbox.Value;
 import lombok.extern.slf4j.Slf4j;
 import org.postgresql.util.PSQLState;
 import org.springframework.dao.DataAccessException;
-import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.handler.annotation.Payload;
@@ -53,42 +52,49 @@ public class PaymentResponseKafkaListener implements KafkaConsumer<Envelope> {
                         .filter(this::isDebeziumCreateEvent)
                         .count());
 
-        messages.forEach(avroModel -> {
-            if (isDebeziumCreateEvent(avroModel)) {
-                log.info("Incoming message in PaymentResponseKafkaListener: {}", avroModel);
-                Value paymentResponseAvroModel = avroModel.getAfter();
-                PaymentOrderEventPayload paymentOrderEventPayload = kafkaMessageHelper
-                        .getOrderEventPayload(paymentResponseAvroModel.getPayload(),
-                                PaymentOrderEventPayload.class);
-                try {
-                    if (PaymentStatus.COMPLETED.name().equals(paymentResponseAvroModel.getPaymentStatus())) {
-                        log.info("Processing successful payment for order id: {}", paymentOrderEventPayload.orderId());
-                        paymentResponseMessageListener.paymentCompleted(
-                                orderMessagingDataMapper.paymentResponseAvroModelToPaymentResponse(
-                                        paymentOrderEventPayload, paymentResponseAvroModel));
-                    } else if (PaymentStatus.CANCELLED.name().equals(paymentResponseAvroModel.getPaymentStatus()) ||
-                            PaymentStatus.FAILED.name().equals(paymentResponseAvroModel.getPaymentStatus())) {
-                        String failureMessages = String.join(FAILURE_MESSAGE_DELIMITER,
-                                Optional.ofNullable(paymentOrderEventPayload.failureMessages()).orElseGet(List::of));
-                        log.info("Processing unsuccessful payment for order id: {}, with failure messages: {}",
-                                paymentOrderEventPayload.orderId(), failureMessages);
-                        paymentResponseMessageListener.paymentCancelled(
-                                orderMessagingDataMapper.paymentResponseAvroModelToPaymentResponse(
-                                        paymentOrderEventPayload, paymentResponseAvroModel));
-                    }
-                } catch (OptimisticLockingFailureException optimisticLockingFailureException) {
-                    // NO-OP for optimistic lock: another thread already updated the order aggregate
-                    log.error("Optimistic locking exception in PaymentResponseKafkaListener for order id: {}",
-                            paymentOrderEventPayload.orderId());
-                } catch (OrderNotFoundException orderNotFoundException) {
-                    // NO-OP for OrderNotFoundException
-                    log.error("No order found for order id: {}",
-                            paymentOrderEventPayload.orderId());
-                } catch (DataAccessException dataAccessException) {
-                    handleDataAccessException(dataAccessException, paymentOrderEventPayload.orderId());
-                }
+        for (int index = 0; index < messages.size(); index++) {
+            Envelope avroModel = messages.get(index);
+            if (!isDebeziumCreateEvent(avroModel)) {
+                continue;
             }
-        });
+            try {
+                process(avroModel);
+            } catch (RuntimeException exception) {
+                // Optimistic-lock conflicts, a missing order or transient DB errors are no longer swallowed:
+                // the container error handler retries this record (the saga's outbox idempotency check turns a
+                // genuine duplicate into a no-op on retry) and dead-letters it if it keeps failing.
+                // The index makes it commit the records before this one and retry from here only.
+                throw new BatchListenerFailedException(
+                        "Failed to process payment response at batch index " + index, exception, index);
+            }
+        }
+    }
+
+    private void process(Envelope avroModel) {
+        log.info("Incoming message in PaymentResponseKafkaListener: {}", avroModel);
+        Value paymentResponseAvroModel = avroModel.getAfter();
+        PaymentOrderEventPayload paymentOrderEventPayload = kafkaMessageHelper
+                .getOrderEventPayload(paymentResponseAvroModel.getPayload(),
+                        PaymentOrderEventPayload.class);
+        try {
+            if (PaymentStatus.COMPLETED.name().equals(paymentResponseAvroModel.getPaymentStatus())) {
+                log.info("Processing successful payment for order id: {}", paymentOrderEventPayload.orderId());
+                paymentResponseMessageListener.paymentCompleted(
+                        orderMessagingDataMapper.paymentResponseAvroModelToPaymentResponse(
+                                paymentOrderEventPayload, paymentResponseAvroModel));
+            } else if (PaymentStatus.CANCELLED.name().equals(paymentResponseAvroModel.getPaymentStatus()) ||
+                    PaymentStatus.FAILED.name().equals(paymentResponseAvroModel.getPaymentStatus())) {
+                String failureMessages = String.join(FAILURE_MESSAGE_DELIMITER,
+                        Optional.ofNullable(paymentOrderEventPayload.failureMessages()).orElseGet(List::of));
+                log.info("Processing unsuccessful payment for order id: {}, with failure messages: {}",
+                        paymentOrderEventPayload.orderId(), failureMessages);
+                paymentResponseMessageListener.paymentCancelled(
+                        orderMessagingDataMapper.paymentResponseAvroModelToPaymentResponse(
+                                paymentOrderEventPayload, paymentResponseAvroModel));
+            }
+        } catch (DataAccessException dataAccessException) {
+            handleDataAccessException(dataAccessException, paymentOrderEventPayload.orderId());
+        }
     }
 
     private boolean isDebeziumCreateEvent(Envelope envelope) {
