@@ -19,4 +19,6 @@ public interface OrderDomainService {
     OrderCancelledEvent cancelOrderPayment(Order order, List<String> failureMessages);
 
     void cancelOrder(Order order, List<String> failureMessages);
+
+    void failOrderCancellation(Order order, List<String> failureMessages);
 }

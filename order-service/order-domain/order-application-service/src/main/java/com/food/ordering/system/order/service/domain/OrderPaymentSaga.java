@@ -86,20 +86,26 @@ public class OrderPaymentSaga implements SagaStep<PaymentResponse> {
                         getCurrentSagaStatus(paymentResponse.getPaymentStatus()))
                 .ifPresentOrElse(
                         orderPaymentOutboxMessage -> {
-                            Order order = rollbackPaymentForOrder(paymentResponse);
+                            Order order = orderSagaHelper.findOrder(paymentResponse.getOrderId());
+                            // CANCELLING means the restaurant rejected an already paid order and this response
+                            // answers the refund request; otherwise it answers the initial payment request.
+                            boolean refundResponse = order.getOrderStatus() == OrderStatus.CANCELLING;
+                            rollbackPaymentForOrder(paymentResponse, order, refundResponse);
                             SagaStatus sagaStatus = orderSagaHelper.orderStatusToSagaStatus(order.getOrderStatus());
 
                             paymentOutboxHelper.save(getUpdatedOutboxMessage(orderPaymentOutboxMessage,
                                     order.getOrderStatus(),
                                     sagaStatus));
 
-                            if (isPaymentCancellationRequestConfirmed(paymentResponse)) {
+                            if (refundResponse) {
+                                // Close the compensating approval step too: COMPENSATED if refunded,
+                                // FAILED if the refund failed.
                                 approvalOutboxHelper.save(getUpdatedApprovalOutboxMessage(paymentResponse.getSagaId(),
                                         order.getOrderStatus(),
                                         sagaStatus));
 
                             }
-                            log.info("Order with id: {} is cancelled", order.getId().getValue());
+                            log.info("Order with id: {} is {}", order.getId().getValue(), order.getOrderStatus());
                         },
                         //idempotency check, if message not present coz probably duplicated, we skip processing gracefully
                         () -> log.info("An outbox message with saga id: {} is already roll backed!", paymentResponse.getSagaId())
@@ -131,12 +137,15 @@ public class OrderPaymentSaga implements SagaStep<PaymentResponse> {
         };
     }
 
-    private Order rollbackPaymentForOrder(PaymentResponse paymentResponse) {
-        log.info("Cancelling order with id: {}", paymentResponse.getOrderId());
-        Order order = orderSagaHelper.findOrder(paymentResponse.getOrderId());
-        orderDomainService.cancelOrder(order, paymentResponse.getFailureMessages());
+    private void rollbackPaymentForOrder(PaymentResponse paymentResponse, Order order, boolean refundResponse) {
+        if (refundResponse && paymentResponse.getPaymentStatus() == PaymentStatus.FAILED) {
+            // The customer was charged but could not be refunded: never report this order as CANCELLED.
+            orderDomainService.failOrderCancellation(order, paymentResponse.getFailureMessages());
+        } else {
+            log.info("Cancelling order with id: {}", paymentResponse.getOrderId());
+            orderDomainService.cancelOrder(order, paymentResponse.getFailureMessages());
+        }
         orderSagaHelper.saveOrder(order);
-        return order;
     }
 
     private OrderApprovalOutboxMessage getUpdatedApprovalOutboxMessage(String sagaId, OrderStatus orderStatus, SagaStatus sagaStatus) {
@@ -154,8 +163,4 @@ public class OrderPaymentSaga implements SagaStep<PaymentResponse> {
                 );
     }
 
-
-    private static boolean isPaymentCancellationRequestConfirmed(PaymentResponse paymentResponse) {
-        return paymentResponse.getPaymentStatus() == PaymentStatus.CANCELLED;
-    }
 }

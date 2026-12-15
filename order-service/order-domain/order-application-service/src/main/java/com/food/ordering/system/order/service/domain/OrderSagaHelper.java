@@ -40,6 +40,7 @@ public class OrderSagaHelper {
             case APPROVED -> SagaStatus.SUCCEEDED;
             case CANCELLING -> SagaStatus.COMPENSATING;
             case CANCELLED -> SagaStatus.COMPENSATED;
+            case CANCELLATION_FAILED -> SagaStatus.FAILED;
             default -> SagaStatus.STARTED;
         };
     }

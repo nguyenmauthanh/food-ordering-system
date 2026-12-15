@@ -13,12 +13,15 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.postgresql.util.PSQLState;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.QueryTimeoutException;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 
 import java.sql.SQLException;
 import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
@@ -96,8 +99,10 @@ class CustomerKafkaListenerTest {
         when(orderMessagingDataMapper.customerAvroModelToCustomerModel(avroModel)).thenReturn(domainModel);
         doThrow(transientDbError).when(customerMessageListener).customerCreated(domainModel);
 
-        assertThrows(QueryTimeoutException.class,
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
                 () -> listener.receive(List.of(avroModel), List.of(CUSTOMER_ID.toString()), List.of(0), List.of(3L)));
+        assertEquals(0, failure.getIndex());
+        assertSame(transientDbError, failure.getCause());
     }
 
     private static CustomerAvroModel buildAvroModel() {

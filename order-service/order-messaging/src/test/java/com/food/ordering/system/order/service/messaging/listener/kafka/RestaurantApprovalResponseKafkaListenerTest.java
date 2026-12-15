@@ -20,6 +20,7 @@ import org.postgresql.util.PSQLState;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.dao.QueryTimeoutException;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 
 import java.sql.SQLException;
 import java.time.Instant;
@@ -29,6 +30,8 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
@@ -135,8 +138,8 @@ class RestaurantApprovalResponseKafkaListenerTest {
     }
 
     @Test
-    @DisplayName("Swallows OptimisticLockingFailureException as idempotent NO-OP without triggering Kafka retry")
-    void shouldSwallowOptimisticLockingFailureException() {
+    @DisplayName("Reports OptimisticLockingFailureException to the container for retry instead of dropping the message")
+    void shouldReportOptimisticLockingFailureForRetry() {
         Value after = buildValue(OrderApprovalStatus.APPROVED.name());
         Envelope envelope = buildCreateEnvelope(after);
         RestaurantOrderEventPayload payload = buildPayload(OrderApprovalStatus.APPROVED.name(), List.of());
@@ -148,15 +151,18 @@ class RestaurantApprovalResponseKafkaListenerTest {
         when(kafkaMessageHelper.getOrderEventPayload(RAW_PAYLOAD, RestaurantOrderEventPayload.class)).thenReturn(payload);
         when(orderMessagingDataMapper.restaurantApprovalResponseAvroModelToRestaurantApprovalResponse(payload, after))
                 .thenReturn(mappedResponse);
-        doThrow(new OptimisticLockingFailureException("Concurrent update"))
-                .when(restaurantApprovalResponseMessageListener).orderApproved(mappedResponse);
+        OptimisticLockingFailureException conflict = new OptimisticLockingFailureException("Concurrent update");
+        doThrow(conflict).when(restaurantApprovalResponseMessageListener).orderApproved(mappedResponse);
 
-        assertDoesNotThrow(() -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(13L)));
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
+                () -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(13L)));
+        assertEquals(0, failure.getIndex());
+        assertSame(conflict, failure.getCause());
     }
 
     @Test
-    @DisplayName("Swallows OrderNotFoundException without triggering Kafka retry")
-    void shouldSwallowOrderNotFoundException() {
+    @DisplayName("Reports OrderNotFoundException to the container (retry, then dead-letter topic) instead of dropping it")
+    void shouldReportOrderNotFoundForRetryAndDeadLetter() {
         Value after = buildValue(OrderApprovalStatus.APPROVED.name());
         Envelope envelope = buildCreateEnvelope(after);
         RestaurantOrderEventPayload payload = buildPayload(OrderApprovalStatus.APPROVED.name(), List.of());
@@ -168,10 +174,12 @@ class RestaurantApprovalResponseKafkaListenerTest {
         when(kafkaMessageHelper.getOrderEventPayload(RAW_PAYLOAD, RestaurantOrderEventPayload.class)).thenReturn(payload);
         when(orderMessagingDataMapper.restaurantApprovalResponseAvroModelToRestaurantApprovalResponse(payload, after))
                 .thenReturn(mappedResponse);
-        doThrow(new OrderNotFoundException("Order not found"))
-                .when(restaurantApprovalResponseMessageListener).orderApproved(mappedResponse);
+        OrderNotFoundException notFound = new OrderNotFoundException("Order not found");
+        doThrow(notFound).when(restaurantApprovalResponseMessageListener).orderApproved(mappedResponse);
 
-        assertDoesNotThrow(() -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(14L)));
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
+                () -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(14L)));
+        assertSame(notFound, failure.getCause());
     }
 
     @Test
@@ -214,8 +222,9 @@ class RestaurantApprovalResponseKafkaListenerTest {
                 .thenReturn(mappedResponse);
         doThrow(transientDbError).when(restaurantApprovalResponseMessageListener).orderApproved(mappedResponse);
 
-        assertThrows(QueryTimeoutException.class,
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
                 () -> listener.receive(List.of(envelope), List.of(SAGA_ID), List.of(0), List.of(16L)));
+        assertSame(transientDbError, failure.getCause());
     }
 
     private static Envelope buildCreateEnvelope(Value after) {

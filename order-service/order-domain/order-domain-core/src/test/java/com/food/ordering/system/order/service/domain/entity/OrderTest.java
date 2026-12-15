@@ -160,6 +160,36 @@ class OrderTest {
     }
 
     @Test
+    void shouldMoveCancellingOrderToCancellationFailedWhenRefundFails() {
+        Order order = validOrderBuilder().build();
+        order.initializeOrder();
+        order.pay();
+        order.initCancel(List.of("Restaurant rejected order"));
+
+        order.failCancellation(List.of("Refund rejected"));
+
+        assertAll(
+                () -> assertEquals(OrderStatus.CANCELLATION_FAILED, order.getOrderStatus()),
+                () -> assertEquals(List.of("Restaurant rejected order", "Refund rejected"), order.getFailureMessages()),
+                // terminal: neither a later cancel nor a second failure may hide the problem
+                () -> assertThrows(OrderDomainException.class, () -> order.cancel(List.of())),
+                () -> assertThrows(OrderDomainException.class, () -> order.failCancellation(List.of())));
+    }
+
+    @Test
+    void shouldRejectCancellationFailureUnlessOrderIsCancelling() {
+        Order pendingOrder = validOrderBuilder().build();
+        pendingOrder.initializeOrder();
+        Order paidOrder = validOrderBuilder().build();
+        paidOrder.initializeOrder();
+        paidOrder.pay();
+
+        assertAll(
+                () -> assertThrows(OrderDomainException.class, () -> pendingOrder.failCancellation(List.of("x"))),
+                () -> assertThrows(OrderDomainException.class, () -> paidOrder.failCancellation(List.of("x"))));
+    }
+
+    @Test
     void shouldRejectIllegalStateTransitions() {
         Order pendingOrder = validOrderBuilder().build();
         pendingOrder.initializeOrder();

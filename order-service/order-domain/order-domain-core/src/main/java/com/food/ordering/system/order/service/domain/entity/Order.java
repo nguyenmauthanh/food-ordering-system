@@ -71,6 +71,17 @@ public class Order extends AggregateRoot<OrderId> {
                 .toList());
     }
 
+    /**
+     * The refund requested by {@link #initCancel} failed: the order cannot reach CANCELLED and must be resolved
+     * manually.
+     */
+    public void failCancellation(List<String> failureMessages) {
+        if (orderStatus != OrderStatus.CANCELLING)
+            throw new OrderDomainException("Order status is not in correct state for failCancellation operation!");
+        orderStatus = OrderStatus.CANCELLATION_FAILED;
+        updateFailureMessages(failureMessages);
+    }
+
     public void cancel(List<String> failureMessages) {
         if (!(orderStatus == OrderStatus.PENDING || orderStatus == OrderStatus.CANCELLING))
             throw new OrderDomainException("Order status is not in correct state for cancel operation!");
